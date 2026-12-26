@@ -1,13 +1,55 @@
 # Usage Metering and Quota Service
 
-A backend service that other applications call to meter their users' usage and decide, per
-action, whether it is allowed. A calling application (an **account**) has a plan with limits
-shared by all its users; each of its **users** has a plan with individual limits. Before doing
-billable work, the application asks the service to **consume** units for a user: the request
-is accepted only if both plans allow it, every decision is recorded with the reason, and
-accepted units are counted.
+**A backend other applications call before doing billable work: "may this user spend 6 units?" It answers yes or no with a reason, and stays exact under concurrent and retried requests.**
 
-TypeScript (Node.js, Express 5) and PostgreSQL. One service, one database.
+![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178C6?logo=typescript&logoColor=white)
+![Node.js 22+](https://img.shields.io/badge/Node.js-22%2B-5FA04E?logo=nodedotjs&logoColor=white)
+![Express 5](https://img.shields.io/badge/Express-5-000000?logo=express&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-14%2B-4169E1?logo=postgresql&logoColor=white)
+
+A calling application (an **account**) has a plan with limits shared by all its users, and each of its **users** has a plan with individual limits. A request is accepted only if both plans allow it. Every decision is recorded with its reason, and accepted units are counted.
+
+| Under load, on one laptop | Result |
+|---|---|
+| 3,000 requests, 100 at a time, against a 1,000-unit allowance | **exactly 1,000 accepted** |
+| 300 requests, each sent 10 times in random order | **300 counted**, 2,700 replayed |
+| 20,000 requests across 20 accounts | 1,298 req/s, p99 79.6 ms, counters exact |
+
+What the example client prints, with every outcome checked:
+
+```console
+3. Processing documents (1 page = 1 unit):
+   OK  bob    intro.pdf                8 pages
+       Accepted: 8 units counted. 9992 units left this month for the account and 12 units for user "bob".
+   OK  bob    contract.pdf             7 pages
+       Accepted: 7 units counted. 9985 units left this month for the account and 5 units for user "bob".
+   NO  bob    thesis.pdf              12 pages
+       Rejected by the plan of user "bob": 12 units is more than its limit of 10 units per request.
+   NO  bob    invoice.pdf              6 pages
+       Rejected by the plan of user "bob": 15 of its 20 monthly units are already used, so 6 units more would exceed the allowance (5 units left).
+```
+
+```mermaid
+sequenceDiagram
+    participant App
+    participant Service
+    participant DB as PostgreSQL
+    App->>Service: POST /v1/consume (user, requestId, units)
+    Service->>DB: BEGIN, read both plans
+    Service->>DB: lock account counter, then user counter
+    Service->>DB: has this requestId been decided?
+    alt already decided
+        DB-->>Service: stored decision
+    else new request
+        Service->>Service: check the four limits (pure function)
+        Service->>DB: if accepted, add units to both counters
+        Service->>DB: store the decision and the limits applied
+    end
+    Service->>DB: COMMIT
+    Service-->>App: accepted or rejected, with the reason
+```
+
+One service, one database. An example client and a Claude-powered agent that pays for what it reads are included.
 
 **Contents:**
 [Quick start](#quick-start) ·
@@ -467,11 +509,12 @@ npm test
 ```
 
 Vitest, against a real PostgreSQL. A global setup recreates `usage_metering_test` and applies
-the migrations; each test starts from empty tables. 117 tests in 10 files:
+the migrations; each test starts from empty tables. 122 tests in 11 files:
 
 | File | Covers |
 |---|---|
 | `decision.test.ts` | the pure decision function, rule order, remaining, explanations |
+| `config.test.ts` | production refuses a missing, default or short admin key |
 | `consume.test.ts` | the transaction: counting, rejection, snapshot, replay, 409, plan edits, UTC month boundary, and **concurrency** (60 parallel requests against a limit of 100 accept exactly 10; 20 parallel retries count once; no deadlocks) |
 | `http.test.ts` | health, 404, malformed or oversized bodies, **API key auth** (missing, malformed, unknown, admin-only) |
 | `isolation.test.ts` | **cross-account isolation**: no reading, consuming, assigning or editing across accounts; shared request ids and user ids stay independent |
